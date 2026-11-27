@@ -1,1 +1,5 @@
 customtkinter
+Pillow
+cryptography
+pywin32; sys_platform == "win32"
+pystray; sys_platform == "win32"

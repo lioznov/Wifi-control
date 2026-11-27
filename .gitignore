@@ -2,3 +2,13 @@
 .idea/
 __pycache__/
 *.pyc
+.classroom/
+classroom_rules.json
+build/
+dist/
+installer-output/*
+!installer-output/ClassroomStudent-Setup.exe
+!installer-output/ClassroomTeacher-Setup.exe
+*.spec
+build-student.log
+build-teacher.log

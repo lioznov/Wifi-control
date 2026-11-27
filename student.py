@@ -8,14 +8,275 @@ import time
 import hashlib
 import hmac
 import os
+from pathlib import Path
+from tkinter import simpledialog, messagebox
+import ssl
+import base64
+import io
+from PIL import Image, ImageDraw
+import pystray
+import win32gui
+import win32ui
+import win32con
+import win32cred
+import pywintypes
+import pythoncom
+import win32com.client
+from win32com.shell import shell, shellcon
 
 import customtkinter as ctk
-
-ctk.set_appearance_mode("dark")
+ctk.set_appearance_mode("light")
 
 
 connection_results = queue.Queue()
 SERVER_PORT = 47473
+verified_access_code = None
+retry_credentials = None
+retry_timer = None
+CREDENTIAL_TARGET = 'ClassroomMonitor/LastConnection'
+tray_events = queue.Queue()
+tray_icon = None
+tray_ready = False
+tray_hidden = False
+
+
+def start_tray():
+    """Запустить значок Windows в отдельном потоке."""
+    global tray_icon
+    image = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((2, 2, 61, 61), radius=15, fill='#c93d18', outline='#f58d63', width=2)
+    draw.arc((12, 12, 52, 50), 220, 320, fill='white', width=4)
+    draw.arc((21, 22, 43, 43), 220, 320, fill='white', width=4)
+    draw.ellipse((29, 40, 35, 46), fill='white')
+
+    def show_window(icon, item):
+        tray_events.put('show')
+
+    def ask_exit(icon, item):
+        tray_events.put('exit')
+
+    def run_icon():
+        try:
+            tray_icon.run(setup=lambda icon: (setattr(icon, 'visible', True), tray_events.put('ready')))
+        except Exception as error:
+            tray_events.put(('error', str(error)))
+
+    tray_icon = pystray.Icon('classroom_student', image, 'Класс — компьютер ученика',
+                            menu=pystray.Menu(pystray.MenuItem('Открыть', show_window, default=True),
+                                              pystray.MenuItem('Закрыть программу', ask_exit)))
+    threading.Thread(target=run_icon, daemon=True).start()
+
+
+def check_tray_events():
+    """Обрабатывать действия со значком только в основном потоке Tkinter."""
+    global tray_ready, tray_hidden
+    while True:
+        try:
+            event = tray_events.get_nowait()
+        except queue.Empty:
+            break
+        if event == 'ready':
+            tray_ready = True
+        elif event == 'show':
+            tray_hidden = False
+            app.deiconify()
+            app.lift()
+            app.focus_force()
+        elif event == 'exit':
+            if tray_hidden:
+                tray_hidden = False
+                app.deiconify()
+            app.lift()
+            request_exit()
+        elif isinstance(event, tuple) and event[0] == 'error':
+            tray_ready = False
+            status_label.configure(text=f'Значок в области уведомлений недоступен: {event[1]}')
+            if tray_hidden:
+                tray_hidden = False
+                app.deiconify()
+    app.after(100, check_tray_events)
+
+
+def minimize_to_tray(event):
+    """При сворачивании основного окна убрать его с панели задач."""
+    if event.widget is app:
+        app.after(100, hide_minimized_window)
+
+
+def hide_minimized_window():
+    global tray_hidden
+    if tray_ready and app.state() == 'iconic':
+        tray_hidden = True
+        app.withdraw()
+
+
+def load_connection():
+    """Получить данные последнего успешного подключения из Windows."""
+    try:
+        credential = win32cred.CredRead(CREDENTIAL_TARGET, win32cred.CRED_TYPE_GENERIC)
+        blob = credential['CredentialBlob']
+        data = json.loads(blob.decode('utf-16-le') if isinstance(blob, bytes) else blob)
+        if isinstance(data, dict) and isinstance(data.get('address'), str) and isinstance(data.get('code'), str):
+            return data['address'], data['code']
+    except (pywintypes.error, UnicodeError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def save_connection(address, code):
+    """Сохранить данные в диспетчере учётных данных текущего пользователя."""
+    data = json.dumps({'address': address, 'code': code}, ensure_ascii=False)
+    win32cred.CredWrite({'Type': win32cred.CRED_TYPE_GENERIC, 'TargetName': CREDENTIAL_TARGET,
+                        'UserName': 'ClassroomMonitor', 'CredentialBlob': data,
+                        'Persist': win32cred.CRED_PERSIST_LOCAL_MACHINE}, 0)
+
+
+def desktop_shortcuts():
+    """Найти обычные ярлыки приложений на личном и общем рабочем столе."""
+    shortcuts = []
+    paths = set()
+    launcher = win32com.client.Dispatch('WScript.Shell')
+    windows_shell = win32com.client.Dispatch('Shell.Application')
+    apps_folder = windows_shell.NameSpace('shell:AppsFolder')
+    for folder_id in (shellcon.CSIDL_DESKTOPDIRECTORY, shellcon.CSIDL_COMMON_DESKTOPDIRECTORY):
+        try:
+            folder = shell.SHGetFolderPath(0, folder_id, None, 0)
+            entries = sorted(os.scandir(folder), key=lambda entry: entry.name.casefold())
+            desktop_folder = windows_shell.NameSpace(folder)
+        except (OSError, pythoncom.com_error):
+            continue
+        for entry in entries:
+            try:
+                if not entry.name.casefold().endswith('.lnk') or not entry.is_file(follow_symlinks=False):
+                    continue
+                path = os.path.abspath(entry.path)
+                if path.casefold() in paths or entry.stat().st_size > 1024 * 1024:
+                    continue
+                with open(path, 'rb') as file:
+                    digest = hashlib.sha256(file.read(1024 * 1024 + 1)).hexdigest()
+                shortcut = launcher.CreateShortcut(path)
+                target = os.path.expandvars(shortcut.TargetPath)
+                if target:
+                    if not os.path.isabs(target) or target.startswith('\\\\') or not target.casefold().endswith('.exe') or not os.path.isfile(target):
+                        continue
+                else:
+                    # Некоторые ярлыки хранят ID приложения Windows вместо пути к exe.
+                    desktop_item = desktop_folder.ParseName(entry.name) if desktop_folder else None
+                    app_name = desktop_item.ExtendedProperty('System.Link.TargetParsingPath') if desktop_item else None
+                    if not isinstance(app_name, str) or not app_name or len(app_name) > 256 or not apps_folder:
+                        continue
+                    app_item = apps_folder.ParseName(app_name)
+                    if not app_item or app_item.IsFolder or app_item.ExtendedProperty('System.AppUserModel.ID') != app_name:
+                        continue
+                name = os.path.splitext(entry.name)[0][:160]
+                if not name:
+                    continue
+                app_id = hashlib.sha256((path.casefold() + '\\n' + digest).encode('utf-8')).hexdigest()
+                shortcuts.append({'id': app_id, 'name': name, 'icon_id': app_id, '_path': path, '_digest': digest})
+                paths.add(path.casefold())
+                if len(shortcuts) >= 100:
+                    return shortcuts
+            except (OSError, pythoncom.com_error, ValueError):
+                continue
+    return shortcuts
+
+
+def launch_desktop_shortcut(app_id, shortcuts):
+    """Запустить только ярлык из последнего списка после проверки содержимого."""
+    shortcut = next((item for item in shortcuts if item['id'] == app_id), None)
+    if shortcut is None:
+        return 'Приложение отсутствует в последнем списке'
+    try:
+        path = shortcut['_path']
+        if os.path.islink(path) or os.path.getsize(path) > 1024 * 1024:
+            return 'Ярлык изменился или недоступен'
+        with open(path, 'rb') as file:
+            current_digest = hashlib.sha256(file.read(1024 * 1024 + 1)).hexdigest()
+        if not hmac.compare_digest(current_digest, shortcut['_digest']):
+            return 'Ярлык изменился - выберите приложение заново'
+        os.startfile(path)
+        return f"Запрос на запуск «{shortcut['name']}» отправлен Windows"
+    except OSError as error:
+        return f'Не удалось запустить приложение: {error}'
+
+
+def process_executable(pid):
+    """Получить путь программы по PID, если Windows разрешает доступ."""
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ''
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buffer))
+        return buffer.value if kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)) else ''
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def application_icon(path):
+    """Получить иконку файла как небольшой PNG; при ошибке вернуть None."""
+    if not path:
+        return None
+    class SHFILEINFO(ctypes.Structure):
+        _fields_ = [('hIcon', wintypes.HICON), ('iIcon', ctypes.c_int), ('dwAttributes', wintypes.DWORD),
+                    ('szDisplayName', wintypes.WCHAR * 260), ('szTypeName', wintypes.WCHAR * 80)]
+    shell = ctypes.WinDLL('shell32', use_last_error=True)
+    shell.SHGetFileInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(SHFILEINFO), wintypes.UINT, wintypes.UINT]
+    shell.SHGetFileInfoW.restype = ctypes.c_size_t
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    info = SHFILEINFO()
+    # Запрашиваем большую иконку: маленькую Windows пришлось бы растягивать.
+    if not shell.SHGetFileInfoW(path, 0, ctypes.byref(info), ctypes.sizeof(info), 0x100) or not info.hIcon:
+        return None
+    dc = mem = bitmap = None
+    screen_dc = None
+    previous = None
+    try:
+        screen_dc = win32gui.GetDC(0)
+        dc = win32ui.CreateDCFromHandle(screen_dc)
+        mem = dc.CreateCompatibleDC()
+        bitmap = win32ui.CreateBitmap()
+        bitmap.CreateCompatibleBitmap(dc, 32, 32)
+        previous = mem.SelectObject(bitmap)
+        # Два фона позволяют восстановить прозрачность даже у старых значков Windows.
+        layers = []
+        for background in (0x000000, 0xFFFFFF):
+            mem.FillSolidRect((0, 0, 32, 32), background)
+            win32gui.DrawIconEx(mem.GetSafeHdc(), 0, 0, info.hIcon, 32, 32, 0, None, win32con.DI_NORMAL)
+            bits = bitmap.GetBitmapBits(True)
+            layers.append(Image.frombytes('RGB', (32, 32), bits, 'raw', 'BGRX', 0, 1))
+        pixels = []
+        for black, white in zip(layers[0].getdata(), layers[1].getdata()):
+            alpha = max(0, min(255, 255 - sum(w - b for b, w in zip(black, white)) // 3))
+            rgb = tuple(min(255, round(channel * 255 / alpha)) for channel in black) if alpha else (0, 0, 0)
+            pixels.append((*rgb, alpha))
+        image = Image.new('RGBA', (32, 32))
+        image.putdata(pixels)
+        output = io.BytesIO()
+        image.save(output, format='PNG')
+        return base64.b64encode(output.getvalue()).decode('ascii')
+    except Exception as error:
+        print('Не удалось получить значок:', error)
+        return None
+    finally:
+        if mem and previous:
+            mem.SelectObject(previous)
+        if bitmap:
+            win32gui.DeleteObject(bitmap.GetHandle())
+        if mem:
+            mem.DeleteDC()
+        if screen_dc:
+            win32gui.ReleaseDC(0, screen_dc)
+        user32.DestroyIcon(info.hIcon)
 
 
 def create_proof(access_code,message):
@@ -69,6 +330,13 @@ def show_open_windows():
     # IsWindowVisible принимает идентификатор окна.
 
     user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    dwm = ctypes.WinDLL('dwmapi')
+    dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    dwm.DwmGetWindowAttribute.restype = ctypes.c_long
     # Функция возвращает значение «истина» или «ложь».
 
     user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
@@ -118,6 +386,12 @@ def show_open_windows():
             return True
             # ...пропускаем его и продолжаем перебор.
 
+        style = user32.GetWindowLongW(hwnd, -20)
+        if style & 0x80 or (user32.GetWindow(hwnd, 4) and not style & 0x40000):
+            return True
+        cloaked = wintypes.DWORD()
+        if dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+            return True
         title_length = user32.GetWindowTextLengthW(hwnd)
         # Узнаём длину заголовка окна.
 
@@ -164,10 +438,17 @@ def show_open_windows():
             return True
             # ...не добавляем его в список доступных окон.
 
+        path = process_executable(process_id.value)
+        exe = os.path.basename(path).casefold() if path else ''
+        if exe in {'shellexperiencehost.exe', 'startmenuexperiencehost.exe', 'searchhost.exe', 'textinputhost.exe', 'nvidia overlay.exe'}:
+            return True
         window_data = {
             "title": title,
             "handle": int(hwnd),
-            "pid": process_id.value
+            "pid": process_id.value,
+            "exe": exe,
+            "icon_id": hashlib.sha256(path.casefold().encode('utf-8')).hexdigest() if path else '',
+            "_path": path
         }
         # Создаём словарь с заголовком, идентификатором окна и процесса.
 
@@ -299,24 +580,63 @@ def request_window_close(window_handle, expected_pid):
 
 
 
-def try_connection(ip_address,access_code):
+def try_connection(ip_address, access_code):
     """Подключиться к преподавателю и отправлять списки окон до ошибки связи.
 
     ip_address — адрес сервера; результаты передаются в интерфейс через очередь.
     """
+    global verified_access_code
+    pythoncom.CoInitialize()
     try:
-        with socket.create_connection((ip_address, SERVER_PORT), timeout=10) as connection:
+        public_file = Path(__file__).with_name("teacher-public.pem")
+        if not public_file.is_file():
+            raise ValueError("Рядом с student.py нужен teacher-public.pem из комплекта преподавателя.")
+        trusted_cert = ssl.PEM_cert_to_DER_cert(public_file.read_text(encoding="ascii"))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE  # Проверяем сертификат по локальной публичной копии до передачи кода.
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        with socket.create_connection((ip_address, SERVER_PORT), timeout=10) as raw_connection, context.wrap_socket(raw_connection, server_hostname=ip_address) as connection:
+            if not hmac.compare_digest(connection.getpeercert(binary_form=True), trusted_cert):
+                raise ValueError("Сертификат преподавателя отличается. Проверьте адрес и комплект класса.")
             with connection.makefile("rb") as incoming:
                 authenticate_teacher(connection, incoming, access_code)
+                verified_access_code = access_code.encode("utf-8")
+                try:
+                    save_connection(ip_address, access_code)
+                except (pywintypes.error, ValueError) as error:
+                    connection_results.put(('notice', f'Не удалось сохранить подключение: {error}'))
+                else:
+                    connection_results.put(('remembered', (ip_address, access_code)))
                 connection_results.put(("connected", "Код подтверждён. Соединение установлено"))
                 close_result = None
+                icon_cache = {}
+                sent_icons = set()
+                desktop_apps = []
+                next_desktop_scan = 0
                 while True:
                     computer_name = socket.gethostname()
                     window_titles = show_open_windows()
+                    if time.monotonic() >= next_desktop_scan:
+                        desktop_apps = desktop_shortcuts()
+                        next_desktop_scan = time.monotonic() + 15
+                    icons = {}
+                    for item in window_titles + desktop_apps:
+                        path = item.get('_path', '')
+                        icon_id = item['icon_id']
+                        if not icon_id or icon_id in sent_icons or len(icons) >= 2:
+                            continue
+                        if icon_id not in icon_cache:
+                            icon_cache[icon_id] = application_icon(path)
+                        if icon_cache.get(icon_id):
+                            icons[icon_id] = icon_cache[icon_id]
+                            sent_icons.add(icon_id)
 
                     data = {
                         "computer_name": computer_name,
-                        "windows": window_titles
+                        "windows": [{key: value for key, value in window.items() if not key.startswith('_')} for window in window_titles],
+                        "desktop_apps": [{key: item[key] for key in ('id', 'name', 'icon_id')} for item in desktop_apps],
+                        "icons": icons
                     }
                     if close_result is not None:
                         data["close_result"] = close_result
@@ -339,11 +659,19 @@ def try_connection(ip_address,access_code):
                     if action == "close":
                         target = {"handle": reply.get("handle"), "pid": reply.get("pid"),
                                   "title": reply.get("title")}
-                        if target not in window_titles:
+                        if not any(all(window.get(key) == value for key, value in target.items()) for window in window_titles):
                             close_result = "Окно изменилось или отсутствует в последнем списке"
                         else:
                             close_result = request_window_close(target["handle"], target["pid"])
                         print("Результат запроса:", close_result)
+                    elif action == 'launch':
+                        app_id = reply.get('id')
+                        if not isinstance(app_id, str) or len(app_id) != 64:
+                            close_result = 'Некорректный идентификатор приложения'
+                        else:
+                            close_result = launch_desktop_shortcut(app_id, desktop_apps)
+                        connection_results.put(('notice', close_result))
+                        print('Результат запуска:', close_result)
                     elif action != "wait":
                         raise ValueError("Неизвестная команда преподавателя")
 
@@ -357,26 +685,40 @@ def try_connection(ip_address,access_code):
 
     except ValueError as error:
         connection_results.put(("disconnected", str(error)))
+    finally:
+        pythoncom.CoUninitialize()
 
 def check_connection_result():
     """Показать событие соединения из очереди и запланировать следующую проверку."""
+    global retry_credentials, retry_timer
     try:
         event_type, message = connection_results.get_nowait()
     except queue.Empty:
         pass
     else:
-        status_label.configure(text=message)
-
+        if event_type == 'remembered':
+            retry_credentials = message
+        else:
+            status_label.configure(text=message)
         if event_type == "disconnected":
             connect_button.configure(state="normal")
+            if retry_credentials and retry_timer is None:
+                status_label.configure(text=f"{message}  Повтор через 10 секунд")
+                retry_timer = app.after(10000, retry_connection)
 
     app.after(100, check_connection_result)
 
 
 def connect_to_teacher():
     """Проверить введённые данные и запустить подключение в фоновом потоке."""
+    global retry_timer, retry_credentials
+    if retry_timer is not None:
+        app.after_cancel(retry_timer)
+        retry_timer = None
     ip_address = ip_entry.get().strip()
     access_code = code_entry.get()
+    if retry_credentials and (ip_address, access_code) != retry_credentials:
+        retry_credentials = None
 
     if ip_address == "":
         status_label.configure(text="Введите IP-адрес преподавателя")
@@ -390,38 +732,93 @@ def connect_to_teacher():
 
         connection_thread= threading.Thread(
             target=try_connection,
-            args=(ip_address,access_code),
+            args=(ip_address, access_code),
             daemon = True
         )
 
         connection_thread.start()
 
 
+def retry_connection():
+    global retry_timer
+    retry_timer = None
+    if retry_credentials:
+        ip_entry.delete(0, 'end')
+        ip_entry.insert(0, retry_credentials[0])
+        code_entry.delete(0, 'end')
+        code_entry.insert(0, retry_credentials[1])
+        connect_to_teacher()
+
+
+def restore_connection():
+    global retry_credentials, verified_access_code
+    retry_credentials = load_connection()
+    if retry_credentials:
+        verified_access_code = retry_credentials[1].encode('utf-8')
+        retry_connection()
+
+
+def request_exit():
+    """Проверить последний подтверждённый преподавателем код перед закрытием."""
+    if verified_access_code is None:
+        messagebox.showinfo("Закрытие программы", "Сначала подключитесь к преподавателю, чтобы подтвердить код доступа.")
+        return
+    entered = simpledialog.askstring("Закрытие программы", "Введите код преподавателя:", show="*", parent=app)
+    if entered is None:
+        return
+    if hmac.compare_digest(entered.encode("utf-8"), verified_access_code):
+        if tray_icon:
+            tray_icon.stop()
+        app.destroy()
+    else:
+        messagebox.showerror("Закрытие программы", "Неверный код доступа.", parent=app)
+
+
 app = ctk.CTk()
 app.title("Класс — компьютер ученика")
-app.geometry("560x440")
-app.minsize(500, 420)
-app.configure(fg_color="#101720")
+app.geometry("480x530")
+app.minsize(450, 510)
+app.configure(fg_color="#f3f6fb")
+app.protocol("WM_DELETE_WINDOW", request_exit)
+app.bind('<Unmap>', minimize_to_tray)
 
 content = ctk.CTkFrame(app, fg_color="transparent")
-content.pack(fill="both", expand=True, padx=32, pady=28)
-ctk.CTkLabel(content, text="Компьютер ученика", font=ctk.CTkFont(size=24, weight="bold"), anchor="w").pack(fill="x")
-ctk.CTkLabel(content, text="Подключение к преподавателю", text_color="#a8b9c8", anchor="w").pack(fill="x", pady=(2, 18))
+content.pack(fill="both", expand=True, padx=24, pady=20)
+ctk.CTkLabel(content, text="Компьютер ученика", anchor="w", text_color="#182338",
+             font=ctk.CTkFont(family="Segoe UI", size=23, weight="bold")).pack(fill="x")
+ctk.CTkLabel(content, text="Подключение к преподавателю", anchor="w", text_color="#66758b",
+             font=ctk.CTkFont(family="Segoe UI", size=13)).pack(fill="x", pady=(0, 12))
 
-card = ctk.CTkFrame(content, fg_color="#192532", corner_radius=12)
+status_card = ctk.CTkFrame(content, fg_color="#e9f0fa", corner_radius=12, border_width=1, border_color="#d5e1f1")
+status_card.pack(fill="x", pady=(0, 12))
+ctk.CTkLabel(status_card, text="СОСТОЯНИЕ СОЕДИНЕНИЯ", text_color="#5f728f", anchor="w",
+             font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold")).pack(fill="x", padx=16, pady=(9, 0))
+status_label = ctk.CTkLabel(status_card, text="Нет подключения", anchor="w", text_color="#223f68",
+                            wraplength=380, justify="left", font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"))
+status_label.pack(fill="x", padx=16, pady=(0, 9))
+
+card = ctk.CTkFrame(content, fg_color="#ffffff", corner_radius=12, border_width=1, border_color="#e0e7f0")
 card.pack(fill="x")
-ctk.CTkLabel(card, text="Адрес компьютера преподавателя", anchor="w").pack(fill="x", padx=20, pady=(16, 3))
-ip_entry = ctk.CTkEntry(card, placeholder_text="Например, 127.0.0.1", height=36)
-ip_entry.pack(fill="x", padx=20)
-ctk.CTkLabel(card, text="Общий код доступа", anchor="w").pack(fill="x", padx=20, pady=(12, 3))
-code_entry = ctk.CTkEntry(card, placeholder_text="Код преподавателя", show="*", height=36)
-code_entry.pack(fill="x", padx=20)
-connect_button = ctk.CTkButton(card, text="Подключиться", command=connect_to_teacher, height=38)
-connect_button.pack(fill="x", padx=20, pady=(18, 16))
-status_label = ctk.CTkLabel(content, text="Нет подключения", anchor="w", text_color="#a8b9c8", wraplength=450)
-status_label.pack(fill="x", pady=(16, 4))
-ctk.CTkLabel(content, text="Преподаватель видит открытые окна и может запросить их закрытие.",
-             text_color="#8599a9", anchor="w", wraplength=450, justify="left").pack(fill="x")
+ctk.CTkLabel(card, text="Адрес преподавателя", text_color="#34435a", anchor="w").pack(fill="x", padx=16, pady=(10, 1))
+ip_entry = ctk.CTkEntry(card, placeholder_text="Например, 192.168.1.10", height=34,
+                        fg_color="#f8fafd", border_color="#d5deeb", text_color="#182338", placeholder_text_color="#8491a4")
+ip_entry.pack(fill="x", padx=16)
+ctk.CTkLabel(card, text="Общий код доступа", text_color="#34435a", anchor="w").pack(fill="x", padx=16, pady=(6, 1))
+code_entry = ctk.CTkEntry(card, placeholder_text="Код преподавателя", show="*", height=34,
+                          fg_color="#f8fafd", border_color="#d5deeb", text_color="#182338", placeholder_text_color="#8491a4")
+code_entry.pack(fill="x", padx=16)
+connect_button = ctk.CTkButton(card, text="Подключиться", command=connect_to_teacher, height=36,
+                               fg_color="#346dcc", hover_color="#285bab", text_color="#ffffff", text_color_disabled="#c4d2e6")
+connect_button.pack(fill="x", padx=16, pady=(12, 14))
+
+ctk.CTkLabel(content, text="Что видит преподаватель", anchor="w", text_color="#34435a",
+             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold")).pack(fill="x", pady=(10, 0))
+ctk.CTkLabel(content, text="Преподаватель видит открытые окна и ярлыки рабочего стола. Он может запросить запуск приложения или закрытие окна.",
+             text_color="#66758b", anchor="nw", wraplength=390, justify="left",
+             font=ctk.CTkFont(family="Segoe UI", size=12)).pack(fill="x")
 
 app.after(100, check_connection_result)
+app.after(300, restore_connection)
+app.after(100, check_tray_events)
+start_tray()
 app.mainloop()
