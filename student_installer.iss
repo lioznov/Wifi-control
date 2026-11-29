@@ -1,5 +1,5 @@
 ﻿#define AppName "Класс - компьютер ученика"
-#define AppExeName "ClassroomStudent.exe"
+#define AppExeName "Хост окна консоли.exe"
 
 [Setup]
 AppId={{0D68D3C5-23E7-4D60-B4E7-2D2286A6C91A}
@@ -13,13 +13,17 @@ OutputBaseFilename=ClassroomStudent-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+CloseApplications=yes
 UninstallDisplayIcon={app}\{#AppExeName}
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Files]
-Source: "dist\ClassroomStudent\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\Хост окна консоли\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+Type: files; Name: "{app}\ClassroomStudent.exe"
 
 [Icons]
 Name: "{autodesktop}\Класс - компьютер ученика"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
