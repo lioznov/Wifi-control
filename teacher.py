@@ -11,10 +11,9 @@ import base64
 import io
 import time
 import sys
-import tkinter as tk
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from tkinter import messagebox, ttk, filedialog
+from tkinter import messagebox, ttk, filedialog, simpledialog
 from PIL import Image, ImageTk
 from cryptography import x509
 from cryptography.x509.oid import NameOID
@@ -24,7 +23,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import customtkinter as ctk
 import glass_ui as glass
 
-ctk.set_appearance_mode("dark")
+ctk.set_appearance_mode("light")
 glass.apply_theme()
 
 student_events = queue.Queue()
@@ -37,7 +36,9 @@ students_names = {}
 student_windows = {}
 notification_history = []
 overview_alerts = set()
-overview_signature = None
+overview_widgets = {}
+overview_layout = None
+OVERVIEW_PREVIEW_ROWS = 3
 student_desktop_apps = {}
 student_choices = {}
 
@@ -52,6 +53,71 @@ icon_images = {}
 rules_path = Path(__file__).resolve().parent / 'classroom_rules.json'
 rules = {}
 automatic_attempts = {}
+
+rooms_path = rules_path.parent / '.classroom' / 'computer_rooms.json'
+try:
+    saved_rooms = json.loads(rooms_path.read_text(encoding='utf-8'))
+    computer_rooms = {k: v for k, v in saved_rooms.items()
+                      if isinstance(k, str) and isinstance(v, str) and v.strip()} if isinstance(saved_rooms, dict) else {}
+except (OSError, ValueError):
+    computer_rooms = {}
+
+
+def room_for(address):
+    name = students_names.get(address, '').strip()
+    if not name:
+        return 'Без кабинета'
+    matches = [a for a in connected_students if students_names.get(a, '').strip().casefold() == name.casefold()]
+    if len(matches) > 1:
+        return 'Одинаковые имена'
+    return computer_rooms.get(name.casefold(), 'Без кабинета')
+
+
+def assign_computer_room(address):
+    name = students_names.get(address, '').strip()
+    if not name or room_for(address) == 'Одинаковые имена':
+        messagebox.showinfo('Кабинет', 'Дождитесь имени компьютера. Имена одновременно подключённых компьютеров должны различаться.')
+        return
+    previous = computer_rooms.get(name.casefold(), '')
+    room = simpledialog.askstring('Кабинет компьютера',
+                                  f'Введите название кабинета для {name}. Пустое поле удалит назначение.',
+                                  initialvalue=previous, parent=app)
+    if room is None:
+        return
+    room = room.strip()
+    if room in ('Все кабинеты', 'Выберите кабинет', 'Без кабинета', 'Одинаковые имена') or len(room) > 60:
+        messagebox.showerror('Кабинет', 'Введите другое название длиной до 60 символов.')
+        return
+    updated = computer_rooms.copy()
+    if room:
+        updated[name.casefold()] = room
+    else:
+        updated.pop(name.casefold(), None)
+    try:
+        rooms_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = rooms_path.with_suffix('.tmp')
+        temp_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding='utf-8')
+        temp_path.replace(rooms_path)
+    except OSError as error:
+        messagebox.showerror('Кабинет', f'Не удалось сохранить кабинет: {error}')
+        return
+    computer_rooms.clear()
+    computer_rooms.update(updated)
+    refresh_overview()
+
+
+def group_scope():
+    room = room_filter.get()
+    if room == 'Выберите кабинет':
+        return set()
+    if room == 'Все кабинеты':
+        return set(connected_students)
+    return {address for address in connected_students if room_for(address) == room}
+
+
+def select_group_room(_choice):
+    refresh_overview()
+
 
 
 def load_rules():
@@ -275,28 +341,26 @@ def update_window_menu():
             new_choices[row_id] = window
 
     old_selection = windows_tree.selection()
-    for row_id in windows_tree.get_children():
-        if row_id not in new_choices:
-            windows_tree.delete(row_id)
-    for row_id, window in new_choices.items():
-        icon = icon_images.get(window.get('icon_id'))
-        if windows_tree.exists(row_id):
-            windows_tree.item(row_id, text=window['title'], image=icon or '')
-        else:
-            windows_tree.insert("", "end", iid=row_id, text=window["title"], image=icon or '')
+    glass.sync_rows(windows_tree, {
+        row_id: (window['title'], icon_images.get(window.get('icon_id')))
+        for row_id, window in new_choices.items()
+    })
 
     window_choices.clear()
     window_choices.update(new_choices)
     selected_window = window_choices.get(old_selection[0]) if old_selection else None
-    close_button.configure(state="normal" if selected_window else "disabled")
+    button_state = "normal" if selected_window else "disabled"
+    if close_button.cget("state") != button_state:
+        close_button.configure(state=button_state)
     count = len(new_choices)
     if selected_student is None:
-        windows_caption.configure(text="Выберите компьютер")
+        caption = "Выберите компьютер"
     elif selected_student not in student_windows:
-        windows_caption.configure(text="Ожидание списка окон…")
+        caption = "Ожидание списка окон…"
     else:
-        windows_caption.configure(text=f"Открытых окон: {count}. Выберите строку для закрытия.")
-        # ...просим преподавателя сделать выбор.
+        caption = f"Открытых окон: {count}. Выберите строку для закрытия."
+    if windows_caption.cget("text") != caption:
+        windows_caption.configure(text=caption)
 
 
 
@@ -324,15 +388,10 @@ def update_desktop_apps():
     """Обновить строки ярлыков, не сбрасывая выбор и положение прокрутки."""
     apps = student_desktop_apps.get(selected_student, [])
     current = {item['id']: item for item in apps}
-    for row_id in desktop_tree.get_children():
-        if row_id not in current:
-            desktop_tree.delete(row_id)
-    for row_id, item in current.items():
-        icon = icon_images.get(item['icon_id'])
-        if desktop_tree.exists(row_id):
-            desktop_tree.item(row_id, text=item['name'], image=icon or '')
-        else:
-            desktop_tree.insert('', 'end', iid=row_id, text=item['name'], image=icon or '')
+    glass.sync_rows(desktop_tree, {
+        row_id: (item['name'], icon_images.get(item['icon_id']))
+        for row_id, item in current.items()
+    })
     if selected_student is None:
         desktop_caption.configure(text='Выберите компьютер')
     elif selected_student not in student_desktop_apps:
@@ -413,61 +472,74 @@ def update_connected_list():
 
 
 def check_student_events():
-    """Обработать одно обновление окон из очереди и запланировать следующую проверку."""
-    try:
-        address, computer_name, window_titles, icons, desktop_apps = student_events.get_nowait()
-    except queue.Empty:
-        pass
-    else:
-        if address in connected_students:
-            for icon_id, encoded in icons.items():
-                if icon_id not in icon_images and isinstance(encoded, str) and len(encoded) < 30000:
-                    try:
-                        raw = base64.b64decode(encoded, validate=True)
-                        with Image.open(io.BytesIO(raw)) as image:
-                            if image.size != (32, 32) or image.format != 'PNG':
-                                continue
-                            icon_images[icon_id] = ImageTk.PhotoImage(image.convert('RGBA'))
-                    except (ValueError, OSError):
-                        pass
-            if address in student_windows:
-                previous = {(item['handle'], item['pid']) for item in student_windows[address]}
-                for item in window_titles:
-                    if (item['handle'], item['pid']) not in previous:
-                        add_notification(computer_name, address, item)
-                        overview_alerts.add(address)
-            students_names[address] = computer_name
-            student_windows[address] = window_titles
-            student_desktop_apps[address] = desktop_apps
-            update_connected_list()
-            enforce_rules(address, window_titles)
-            refresh_overview()
+    """Обработать пачку сообщений и обновить интерфейс один раз."""
+    names_changed = selected_changed = overview_changed = False
+    for _ in range(12):
+        try:
+            address, computer_name, window_titles, icons, desktop_apps = student_events.get_nowait()
+        except queue.Empty:
+            break
+        if address not in connected_students:
+            continue
+        icons_changed = False
+        for icon_id, encoded in icons.items():
+            if icon_id not in icon_images and isinstance(encoded, str) and len(encoded) < 30000:
+                try:
+                    raw = base64.b64decode(encoded, validate=True)
+                    with Image.open(io.BytesIO(raw)) as image:
+                        if image.size != (32, 32) or image.format != 'PNG':
+                            continue
+                        icon_images[icon_id] = ImageTk.PhotoImage(image.convert('RGBA'))
+                        icons_changed = True
+                except (ValueError, OSError):
+                    pass
+        if address in student_windows:
+            previous = {(item['handle'], item['pid']): item for item in student_windows[address]}
+            current = {(item['handle'], item['pid']): item for item in window_titles}
+            for key, item in previous.items():
+                if key not in current:
+                    add_notification(computer_name, address, item, event='closed')
+            for key, item in current.items():
+                if key not in previous:
+                    add_notification(computer_name, address, item)
+                    overview_alerts.add(address)
+        changed = (student_windows.get(address) != window_titles
+                   or student_desktop_apps.get(address) != desktop_apps)
+        name_changed = students_names.get(address) != computer_name
+        names_changed |= name_changed
+        selected_changed |= (address == selected_student and changed) or icons_changed
+        overview_changed |= changed or name_changed or icons_changed
+        students_names[address] = computer_name
+        student_windows[address] = window_titles
+        student_desktop_apps[address] = desktop_apps
+        enforce_rules(address, window_titles)
+    if names_changed:
+        update_connected_list()
+    elif selected_changed:
+        update_window_menu()
+        update_desktop_apps()
+    if overview_changed and overview_tab.winfo_ismapped():
+        refresh_overview()
     app.after(100, check_student_events)
 
 
-def add_notification(computer_name, address, window):
-    """Добавить событие и показать последнее сообщение над вкладками."""
+def add_notification(computer_name, address, window=None, *, event='opened'):
+    """Сохранить в истории и показать уведомление в углу экрана."""
     timestamp = time.strftime("%H:%M:%S")
-    title = window['title']
-    message = f"{timestamp}  ·  {computer_name} ({address[0]}:{address[1]})  ·  {title}"
+    label = {'opened': 'Открыто окно', 'closed': 'Закрыто окно', 'disconnected': 'Компьютер отключился'}[event]
+    detail = f"{label}: {window['title']}" if window else label
+    room = room_for(address)
+    message = f"{timestamp}  ·  {room}  ·  {computer_name} ({address[0]}:{address[1]})  ·  {detail}"
     row_id = notifications_tree.insert("", 0, text=message)
-    notification_history.append({"id": row_id, "address": address, "window": (window['handle'], window['pid']),
-                                 "computer": computer_name, "title": title})
+    window_key = (window['handle'], window['pid']) if window else None
+    notification_history.append({"id": row_id, "address": address, "window": window_key,
+                                 "computer": computer_name, "room": room, "title": detail})
     if len(notification_history) > 200:
         old = notification_history.pop(0)
         notifications_tree.delete(old["id"])
-    latest_notification.configure(text=f"Новое окно: {computer_name} — {title}")
-
-
-def add_disconnection_notification(computer_name, address):
-    timestamp = time.strftime('%H:%M:%S')
-    message = f'{timestamp}  ·  {computer_name} ({address[0]}:{address[1]})  ·  Отключился'
-    row_id = notifications_tree.insert('', 0, text=message)
-    notification_history.append({'id': row_id, 'address': address, 'window': None,
-                                 'computer': computer_name, 'title': 'Отключился'})
-    if len(notification_history) > 200:
-        notifications_tree.delete(notification_history.pop(0)['id'])
-    latest_notification.configure(text=f'Отключился: {computer_name} — {address[0]}')
+    preview = f"{room} · {computer_name} — {detail}"
+    latest_notification.configure(text=preview)
+    corner_notifications.post(preview)
 
 
 def selected_notification():
@@ -508,15 +580,15 @@ def mark_notification_read():
     notification_history.remove(item)
     if notification_history:
         last = notification_history[-1]
-        latest_notification.configure(text=f"{last['computer']} — {last['title']}")
+        latest_notification.configure(text=f"{last['room']} · {last['computer']} — {last['title']}")
     else:
-        latest_notification.configure(text="Новых окон пока нет")
+        latest_notification.configure(text="Новых уведомлений пока нет")
 
 
 def clear_notifications():
     notification_history.clear()
     notifications_tree.delete(*notifications_tree.get_children())
-    latest_notification.configure(text="Новых окон пока нет")
+    latest_notification.configure(text="Новых уведомлений пока нет")
 
 
 def handle_student(connection, address,access_code, tls_context):
@@ -689,15 +761,17 @@ def check_presence_events():
         if event_type == "connected":
             connected_students.add(address)
         elif event_type == "disconnected":
-            if address in connected_students and address in students_names:
-                add_disconnection_notification(students_names[address], address)
+            if address in connected_students:
+                name = students_names.get(address) or address[0]
+                add_notification(name, address, event='disconnected')
             connected_students.discard(address)
             students_names.pop(address, None)
             student_windows.pop(address, None)
             student_desktop_apps.pop(address, None)
             overview_alerts.discard(address)
         update_connected_list()
-        refresh_overview()
+        if overview_tab.winfo_ismapped():
+            refresh_overview()
     app.after(100, check_presence_events)
 
 
@@ -741,6 +815,8 @@ def check_command_results():
     else:
         action_status.configure(text=f"{address[0]}:{address[1]} — {result}")
         desktop_status.configure(text=f"{address[0]}:{address[1]} — {result}")
+        if not group_log.winfo_manager():
+            group_log.pack(fill='x', pady=4)
         group_log.configure(state='normal')
         group_log.insert('end', f"{address[0]}:{address[1]} — {result}\n")
         group_log.see('end')
@@ -749,60 +825,143 @@ def check_command_results():
 
 
 def common_apps():
-    """Сопоставить программы по имени exe, ярлыки по имени на рабочем столе."""
-    if not connected_students or any(a not in student_windows or a not in student_desktop_apps for a in connected_students):
-        return {}
-    window_sets = [{w['exe'].casefold() for w in student_windows[a] if w.get('exe')} for a in connected_students]
-    shortcut_sets = []
-    for address in connected_students:
+    """Найти доступные действия и компьютеры, на которых их можно выполнить."""
+    targets = {}
+    for address in group_scope():
+        for window in student_windows.get(address, []):
+            name = window.get('exe', '').strip().casefold()
+            if name:
+                targets.setdefault(('close', name), set()).add(address)
         counts = {}
-        for item in student_desktop_apps[address]:
+        for item in student_desktop_apps.get(address, []):
             name = item['name'].strip().casefold()
             counts[name] = counts.get(name, 0) + 1
-        shortcut_sets.append({name for name, count in counts.items() if name and count == 1})
+        for name, count in counts.items():
+            if name and count == 1:
+                targets.setdefault(('launch', name), set()).add(address)
+
     choices = {}
-    for name in sorted(set.intersection(*window_sets)):
-        choices[f'Закрыть окна · {name}'] = ('close', name)
-    for name in sorted(set.intersection(*shortcut_sets)):
-        choices[f'Запустить ярлык · {name}'] = ('launch', name)
+    for (action, name), addresses in sorted(targets.items()):
+        label = 'Закрыть окна' if action == 'close' else 'Запустить ярлык'
+        text = f"{label} · {name} ({len(addresses)} из {len(group_scope())})"
+        choices[text] = (action, name, frozenset(addresses))
     return choices
 
 
+def scroll_overview_windows(event):
+    event.widget.yview_scroll(-int(event.delta / 120), 'units')
+    return 'break'
+
+
 def refresh_overview():
-    global overview_signature, common_choices
-    signature = tuple((a, students_names.get(a), a in overview_alerts,
-                       tuple((w.get('handle'), w.get('pid'), w.get('title'), w.get('icon_id'),
-                              w.get('icon_id') in icon_images) for w in student_windows.get(a, [])))
-                      for a in sorted(connected_students))
-    if signature != overview_signature:
-        overview_signature = signature
-        for widget in overview_cards.winfo_children():
-            widget.destroy()
-        if not connected_students:
-            ctk.CTkLabel(overview_cards, text='Пока нет подключённых компьютеров', text_color=glass.MUTED).pack(pady=20)
-        for address in sorted(connected_students):
-            card = ctk.CTkFrame(overview_cards, fg_color='#582922' if address in overview_alerts else glass.PANEL,
-                                border_width=1, border_color='#ee6740' if address in overview_alerts else glass.RIM, corner_radius=10)
-            card.pack(fill='x', padx=4, pady=4)
-            title = f"{students_names.get(address, 'Компьютер')}  ·  {address[0]}:{address[1]}"
-            ctk.CTkButton(card, text=title, anchor='w', fg_color='transparent', hover_color='#733b2c',
-                          command=lambda a=address: open_overview_computer(a)).pack(fill='x', padx=8, pady=(5, 0))
-            windows = student_windows.get(address, [])
-            if not windows:
-                ctk.CTkLabel(card, text='Нет открытых окон или список загружается', text_color=glass.MUTED).pack(anchor='w', padx=16)
-            for window in windows:
-                line = tk.Frame(card, bg='#582922' if address in overview_alerts else glass.PANEL)
-                line.pack(fill='x', padx=16)
-                icon = icon_images.get(window.get('icon_id'))
-                if icon:
-                    tk.Label(line, image=icon, bg=line['bg']).pack(side='left', padx=(0, 8))
-                tk.Label(line, text=window['title'], anchor='w', fg='#f3ebe6', bg=line['bg']).pack(side='left', fill='x', expand=True)
+    global common_choices
+    for address in overview_widgets.keys() - connected_students:
+        overview_widgets.pop(address)[0].destroy()
+    for address in sorted(connected_students):
+        if address not in overview_widgets:
+            card = glass.card(overview_cards)
+            card.configure(height=200)
+            card.pack_propagate(False)
+            button = ctk.CTkButton(card, anchor='w', fg_color='transparent', text_color=glass.TEXT,
+                                   hover_color='#eee8f7', width=0, height=30,
+                                   font=ctk.CTkFont(size=13, weight='bold'),
+                                   command=lambda a=address: open_overview_computer(a))
+            button.pack(fill='x', padx=8, pady=(5, 0))
+            room_button = ctk.CTkButton(card, anchor='w', height=22, width=0,
+                                        fg_color='transparent', hover_color='#eee8f7',
+                                        text_color=glass.MUTED, font=ctk.CTkFont(size=11),
+                                        command=lambda a=address: assign_computer_room(a))
+            room_button.pack(fill='x', padx=12)
+            footer_row = ctk.CTkFrame(card, fg_color='transparent', height=24)
+            footer_row.pack(side='bottom', fill='x', padx=8, pady=(0, 4))
+            footer_row.pack_propagate(False)
+            read_button = ctk.CTkButton(footer_row, text='Прочитано', width=76, height=22,
+                                        fg_color='#f9e7ad', hover_color='#f0d78d', text_color='#5e4714',
+                                        font=ctk.CTkFont(size=11),
+                                        command=lambda a=address: acknowledge_overview_alert(a))
+            footer = ctk.CTkLabel(footer_row, text_color=glass.MUTED, anchor='w', height=22,
+                                  font=ctk.CTkFont(size=11))
+            footer.pack(side='left', padx=(4, 0))
+            list_frame = ctk.CTkFrame(card, fg_color='transparent', corner_radius=0)
+            list_frame.pack(fill='both', expand=True, padx=8, pady=(3, 3))
+            tree = ttk.Treeview(list_frame, show='tree', style='Overview.Classroom.Treeview',
+                                selectmode='none', takefocus=False, height=OVERVIEW_PREVIEW_ROWS)
+            glass.scroll_list(tree)
+            tree.bind('<MouseWheel>', scroll_overview_windows)
+            tree.bind('<Button-1>', lambda event, a=address: open_overview_computer(a) or 'break')
+            overview_widgets[address] = card, button, footer, tree, read_button, room_button, None
+        card, button, footer, tree, read_button, room_button, previous = overview_widgets[address]
+        windows = student_windows.get(address)
+        rows = {
+            f"{w['handle']}:{w['pid']}": (w['title'], icon_images.get(w.get('icon_id')))
+            for w in (windows or [])
+        }
+        name = students_names.get(address, 'Компьютер')
+        title = name if len(name) <= 22 else name[:21] + '…'
+        alert = address in overview_alerts
+        count = len(windows) if windows is not None else None
+        room = room_for(address)
+        signature = (title, alert, count, room, rows)
+        if signature == previous:
+            continue
+        overview_widgets[address] = card, button, footer, tree, read_button, room_button, signature
+        card.configure(fg_color='#fff8dc' if alert else glass.PANEL,
+                       border_color='#c69a27' if alert else glass.RIM)
+        button.configure(text=title)
+        room_button.configure(text=f'Кабинет: {room[:20]}')
+        glass.sync_rows(tree, rows)
+        if count is None:
+            summary = 'Список загружается…'
+        elif count == 0:
+            summary = 'Нет открытых окон'
+        else:
+            summary = f'Окон: {count}'
+        if alert:
+            read_button.pack(side='right')
+            footer.configure(text='Новое окно', text_color='#765b13')
+        else:
+            read_button.pack_forget()
+            footer.configure(text=summary, text_color=glass.MUTED)
+    layout_overview()
+    room_values = ['Выберите кабинет', 'Все кабинеты', 'Без кабинета']
+    room_values.extend(sorted(set(computer_rooms.values()), key=str.casefold))
+    if room_filter.cget('values') != room_values:
+        selected_room = room_filter.get()
+        room_filter.configure(values=room_values)
+        if selected_room not in room_values:
+            room_filter.set('Выберите кабинет')
+    previous_choice = common_choices.get(common_menu.get())
     common_choices = common_apps()
-    values = list(common_choices) or ['Нет общих приложений']
+    values = list(common_choices) or ['Нет доступных приложений']
     if common_menu.cget('values') != values:
-        current = common_menu.get()
+        current = next((label for label, choice in common_choices.items()
+                        if previous_choice and choice[:2] == previous_choice[:2]), values[0])
         common_menu.configure(values=values, state='normal' if common_choices else 'disabled')
-        common_menu.set(current if current in common_choices else values[0])
+        common_menu.set(current)
+
+
+
+def layout_overview(event=None):
+    """Переложить карточки при изменении ширины или состава класса."""
+    global overview_layout
+    width = event.width if event else overview_cards.winfo_width()
+    columns = max(1, min(4, int(width // overview_cards._apply_widget_scaling(200))))
+    addresses = tuple(sorted(overview_widgets))
+    layout = (columns, addresses)
+    if layout == overview_layout:
+        return
+    if overview_layout is None or overview_layout[0] != columns:
+        for column in range(4):
+            overview_cards.grid_columnconfigure(column, weight=int(column < columns),
+                                                uniform='computers' if column < columns else '')
+    overview_layout = layout
+    if not addresses:
+        overview_empty.grid(row=0, column=0, columnspan=columns, sticky='ew', pady=20)
+        return
+    overview_empty.grid_remove()
+    for index, address in enumerate(addresses):
+        row, column = divmod(index, columns)
+        overview_widgets[address][0].grid(row=row, column=column, sticky='nsew', padx=5, pady=5)
 
 
 def open_overview_computer(address):
@@ -814,30 +973,66 @@ def open_overview_computer(address):
     refresh_overview()
 
 
+def acknowledge_overview_alert(address):
+    """Снять отметку с карточки и оставить текущий раздел открытым."""
+    if address in overview_alerts:
+        overview_alerts.discard(address)
+        refresh_overview()
+
+
 def run_group_action():
     choice = common_choices.get(common_menu.get())
     if not choice:
         return
-    action, name = choice
-    addresses = set(connected_students)
+    action, name, addresses = choice
+    connected = frozenset(connected_students)
+    selected_room = room_filter.get()
     if common_apps().get(common_menu.get()) != choice:
         messagebox.showinfo('Весь класс', 'Списки изменились. Выберите приложение заново.')
         refresh_overview()
         return
+
+    def computer_label(address):
+        return f"{students_names.get(address, 'Компьютер')} ({address[0]}:{address[1]})"
+
+    included = '\n'.join(computer_label(address) for address in sorted(addresses))
+    excluded = '\n'.join(computer_label(address) for address in sorted(group_scope() - addresses))
+    snapshots = {
+        address: (list(student_windows.get(address, [])) if action == 'close'
+                  else list(student_desktop_apps.get(address, [])))
+        for address in addresses
+    }
     description = 'закрытие окон' if action == 'close' else 'запуск ярлыка'
-    if not messagebox.askyesno('Весь класс', f'Запросить {description} «{name}» на {len(addresses)} компьютерах?\n\nНазвание ярлыка может совпадать у разных программ. При закрытии возможна потеря данных.'):
+    scope = frozenset(group_scope())
+    message = f"Кабинет: {selected_room}\nЗапросить {description} «{name}» на {len(addresses)} из {len(scope)} компьютеров?\n\nПолучат запрос:\n{included}"
+    if excluded:
+        message += f"\n\nПропущены (нет подходящего окна или однозначного ярлыка, либо список ещё загружается):\n{excluded}"
+    if action == 'close':
+        message += '\n\nПри закрытии возможна потеря несохранённых данных.'
+    else:
+        message += '\n\nОдинаковые названия ярлыков могут относиться к разным программам.'
+    if not messagebox.askyesno('Весь класс', message):
         return
-    if addresses != connected_students or common_apps().get(common_menu.get()) != choice:
+    current_snapshots = {
+        address: (student_windows.get(address, []) if action == 'close'
+                  else student_desktop_apps.get(address, []))
+        for address in addresses
+    }
+    if (connected != connected_students or selected_room != room_filter.get() or scope != group_scope()
+            or common_apps().get(common_menu.get()) != choice
+            or snapshots != current_snapshots):
         messagebox.showwarning('Весь класс', 'Состав класса или список приложений изменился. Повторите выбор.')
+        refresh_overview()
         return
+
     queued, skipped = 0, 0
     with command_lock:
         for address in addresses:
             if action == 'close':
                 commands = [{'action': 'close', 'handle': w['handle'], 'pid': w['pid'], 'title': w['title']}
-                            for w in student_windows[address] if w.get('exe', '').casefold() == name]
+                            for w in student_windows.get(address, []) if w.get('exe', '').strip().casefold() == name]
             else:
-                commands = [{'action': 'launch', 'id': item['id']} for item in student_desktop_apps[address]
+                commands = [{'action': 'launch', 'id': item['id']} for item in student_desktop_apps.get(address, [])
                             if item['name'].strip().casefold() == name]
             target = command_queues.get(address)
             for command in commands:
@@ -848,7 +1043,7 @@ def run_group_action():
                     queued += 1
                 except queue.Full:
                     skipped += 1
-    group_status.configure(text=f'В очереди запросов: {queued} · Не удалось поставить: {skipped}. Результаты появятся ниже.')
+    group_status.configure(text=f'Запросов в очереди: {queued} · Не удалось поставить: {skipped}. Результаты появятся ниже.')
 
 
 common_choices = {}
@@ -856,25 +1051,26 @@ common_choices = {}
 
 app = ctk.CTk()
 app.title("Класс — панель преподавателя")
-app.geometry("940x740")
-app.minsize(660, 620)
+app.geometry("1120x760")
+app.minsize(850, 650)
 app.configure(fg_color=glass.NIGHT)
 
 style = ttk.Style(app)
 style.theme_use("clam")
 style.configure("Classroom.Treeview", background=glass.INK, fieldbackground=glass.INK,
-                foreground="#eff5fa", borderwidth=0, rowheight=36, font=("Segoe UI", 11))
+                foreground=glass.TEXT, borderwidth=0, rowheight=36, font=("Segoe UI", 11))
 style.layout("Classroom.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
-style.map("Classroom.Treeview", background=[("selected", "#8d321c")], foreground=[("selected", "white")])
+style.map("Classroom.Treeview", background=[("selected", "#e7dcf5")], foreground=[("selected", glass.TEXT)])
+style.configure('Overview.Classroom.Treeview', rowheight=32, font=('Segoe UI', 10))
 
 content = ctk.CTkFrame(app, fg_color="transparent")
-content.pack(fill="both", expand=True, padx=18, pady=12)
-glass.header(content, "Панель преподавателя", "Компьютеры и приложения класса")
-latest_notification = ctk.CTkLabel(content, text="Новых окон пока нет", anchor="w", text_color=glass.MUTED)
-latest_notification.pack(fill="x", padx=6, pady=(0, 5))
-main_tab, desktop_tab, rules_tab, notifications_tab, overview_tab = glass.navigation(
-    content, ("Окна", "Приложения", "Правила", "Уведомления", "Весь класс")
+content.pack(fill="both", expand=True)
+workspace, pages = glass.navigation(
+    content, ("Окна учеников", "Приложения", "Правила", "Уведомления", "Весь класс")
 )
+main_tab, desktop_tab, rules_tab, notifications_tab, overview_tab = pages
+latest_notification = glass.status_line(workspace, "Новых уведомлений пока нет", before=main_tab)
+corner_notifications = glass.CornerNotifications(app)
 
 server_card = glass.card(main_tab)
 server_card.pack(fill="x", pady=(0, 12))
@@ -886,10 +1082,9 @@ code_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
 start_button = ctk.CTkButton(server_row, text="Запустить сервер", command=start_server, height=36)
 start_button.pack(side="left")
 ctk.CTkButton(server_card, text='Импортировать ключ класса', command=import_class_key,
-              fg_color=glass.PANEL, hover_color='#493028', border_width=1,
+              fg_color='#eee7f8', hover_color='#dfd2ef', text_color=glass.TEXT, border_width=1,
               border_color=glass.RIM, width=220).pack(anchor='w', padx=18, pady=(3, 3))
-status_label = ctk.CTkLabel(server_card, text="Сервер не запущен", text_color=glass.MUTED, anchor="w")
-status_label.pack(fill="x", padx=18, pady=(0, 10))
+status_label = glass.status_line(server_card, "Сервер не запущен", padx=18, pady=(0, 10))
 student_card = glass.card(main_tab)
 student_card.pack(fill="x", pady=(0, 12))
 student_header = ctk.CTkFrame(student_card, fg_color="transparent")
@@ -913,11 +1108,11 @@ scrollbar = glass.scroll_list(windows_tree)
 windows_tree.bind("<<TreeviewSelect>>", select_window)
 action_row = ctk.CTkFrame(window_card, fg_color="transparent")
 close_button = ctk.CTkButton(action_row, text="Закрыть выбранное окно", command=request_selected_close,
-                             state="disabled", fg_color="#97341f", hover_color="#c64827", height=36)
+                             state="disabled", fg_color="#b35c20", hover_color="#994a15", height=36)
 close_button.pack(side="left")
 ctk.CTkButton(action_row, text="Добавить в правила", command=add_rule, height=36).pack(side='left', padx=10)
-action_status = ctk.CTkLabel(window_card, text="Выберите окно в списке", text_color=glass.MUTED, anchor="w", wraplength=600)
-action_status.pack(side="bottom", fill="x", padx=18, pady=(0, 12))
+action_status = glass.status_line(window_card, "Выберите окно в списке", two_lines=True,
+                                 side="bottom", padx=18, pady=(0, 8))
 action_row.pack(side="bottom", fill="x", padx=18, pady=(12, 4))
 list_frame.pack(fill="both", expand=True, padx=18)
 
@@ -932,8 +1127,8 @@ desktop_caption = ctk.CTkLabel(desktop_card, text='Выберите компью
 desktop_caption.pack(fill='x', padx=18, pady=(8, 4))
 desktop_list_frame = ctk.CTkFrame(desktop_card, fg_color='transparent')
 desktop_action_row = ctk.CTkFrame(desktop_card, fg_color='transparent')
-desktop_status = ctk.CTkLabel(desktop_card, text='Выберите приложение в списке', text_color=glass.MUTED, anchor='w', wraplength=600)
-desktop_status.pack(side='bottom', fill='x', padx=18, pady=(0, 12))
+desktop_status = glass.status_line(desktop_card, "Выберите приложение в списке", two_lines=True,
+                                  side="bottom", padx=18, pady=(0, 8))
 desktop_action_row.pack(side='bottom', fill='x', padx=18, pady=(12, 4))
 launch_button = ctk.CTkButton(desktop_action_row, text='Запустить выбранное приложение', command=request_app_launch, state='disabled', height=36)
 launch_button.pack(side='left')
@@ -962,9 +1157,9 @@ refresh_rules()
 
 notifications_card = glass.card(notifications_tab)
 notifications_card.pack(fill="both", expand=True, pady=(10, 0))
-ctk.CTkLabel(notifications_card, text="Новые окна учеников", font=ctk.CTkFont(size=18, weight="bold"),
+ctk.CTkLabel(notifications_card, text="События класса", font=ctk.CTkFont(size=18, weight="bold"),
              anchor="w").pack(fill="x", padx=18, pady=(14, 3))
-ctk.CTkLabel(notifications_card, text="Время, компьютер и название окна", text_color=glass.MUTED,
+ctk.CTkLabel(notifications_card, text="Открытие и закрытие окон, отключение компьютеров", text_color=glass.MUTED,
              anchor="w").pack(fill="x", padx=18, pady=(0, 8))
 notification_actions = ctk.CTkFrame(notifications_card, fg_color="transparent")
 notification_actions.pack(side="bottom", fill="x", padx=18, pady=14)
@@ -980,22 +1175,29 @@ notifications_tree.bind("<Double-1>", open_notification_computer)
 overview_header = ctk.CTkFrame(overview_tab, fg_color='transparent')
 overview_header.pack(fill='x', pady=(6, 5))
 ctk.CTkLabel(overview_header, text='Общие приложения', font=ctk.CTkFont(size=16, weight='bold')).pack(anchor='w')
-ctk.CTkLabel(overview_header, text='Обнаружены на всех подключённых компьютерах', text_color=glass.MUTED).pack(anchor='w')
+ctk.CTkLabel(overview_header, text='Доступные действия и количество компьютеров', text_color=glass.MUTED).pack(anchor='w')
+room_filter = ctk.CTkOptionMenu(overview_header, values=['Выберите кабинет', 'Все кабинеты', 'Без кабинета'],
+                                command=select_group_room)
+room_filter.set('Выберите кабинет')
+room_filter.pack(anchor='w', pady=(3, 2))
 common_row = ctk.CTkFrame(overview_header, fg_color='transparent')
 common_row.pack(fill='x', pady=4)
-common_menu = ctk.CTkOptionMenu(common_row, values=['Нет общих приложений'], state='disabled')
+common_menu = ctk.CTkOptionMenu(common_row, values=['Нет доступных приложений'], state='disabled')
 common_menu.pack(side='left', fill='x', expand=True, padx=(0, 8))
-common_menu.set('Нет общих приложений')
-ctk.CTkButton(common_row, text='Выполнить для всех', command=run_group_action).pack(side='left')
-group_status = ctk.CTkLabel(overview_header, text='Выберите общее приложение', text_color=glass.MUTED, anchor='w')
+common_menu.set('Нет доступных приложений')
+ctk.CTkButton(common_row, text='Выполнить для кабинета', command=run_group_action).pack(side='left')
+group_status = ctk.CTkLabel(overview_header, text='Выберите приложение', text_color=glass.MUTED, anchor='w')
 group_status.pack(fill='x')
 group_log = ctk.CTkTextbox(overview_header, height=65, state='disabled')
-group_log.pack(fill='x', pady=4)
 ctk.CTkLabel(overview_tab, text='Компьютеры и открытые окна', font=ctk.CTkFont(size=15, weight='bold')).pack(anchor='w')
-ctk.CTkLabel(overview_tab, text='Красный цвет — новое окно. Нажмите на компьютер, чтобы посмотреть его окна.',
+ctk.CTkLabel(overview_tab, text='Нажмите на кабинет в карточке, чтобы назначить его компьютеру.',
              text_color=glass.MUTED).pack(anchor='w')
-overview_cards = ctk.CTkScrollableFrame(overview_tab, fg_color='transparent')
+overview_cards = ctk.CTkScrollableFrame(overview_tab, fg_color='transparent',
+                                       scrollbar_button_color='#b2a0c9', scrollbar_button_hover_color='#8567ac')
 overview_cards.pack(fill='both', expand=True, pady=(4, 0))
+overview_empty = ctk.CTkLabel(overview_cards, text='Пока нет подключённых компьютеров', text_color=glass.MUTED)
+overview_tab.on_show = refresh_overview
+overview_cards.bind('<Configure>', layout_overview, add='+')
 refresh_overview()
 
 app.after(100, check_student_events)

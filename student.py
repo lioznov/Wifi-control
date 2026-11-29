@@ -8,12 +8,13 @@ import time
 import hashlib
 import hmac
 import os
+import sys
 from pathlib import Path
 from tkinter import simpledialog, messagebox
 import ssl
 import base64
 import io
-from PIL import Image, ImageDraw
+from PIL import Image
 import pystray
 import win32gui
 import win32ui
@@ -33,6 +34,7 @@ SERVER_PORT = 47473
 verified_access_code = None
 retry_credentials = None
 retry_timer = None
+connecting = False
 CREDENTIAL_TARGET = 'ClassroomMonitor/LastConnection'
 tray_events = queue.Queue()
 tray_icon = None
@@ -40,15 +42,14 @@ tray_ready = False
 tray_hidden = False
 
 
+def student_icon_path():
+    return Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent)) / 'student-icon.ico'
+
+
 def start_tray():
     """Запустить значок Windows в отдельном потоке."""
     global tray_icon
-    image = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((2, 2, 61, 61), radius=15, fill='#c93d18', outline='#f58d63', width=2)
-    draw.arc((12, 12, 52, 50), 220, 320, fill='white', width=4)
-    draw.arc((21, 22, 43, 43), 220, 320, fill='white', width=4)
-    draw.ellipse((29, 40, 35, 46), fill='white')
+    image = Image.open(student_icon_path()).convert('RGBA')
 
     def show_window(icon, item):
         tray_events.put('show')
@@ -117,9 +118,14 @@ def load_connection():
         credential = win32cred.CredRead(CREDENTIAL_TARGET, win32cred.CRED_TYPE_GENERIC)
         blob = credential['CredentialBlob']
         data = json.loads(blob.decode('utf-16-le') if isinstance(blob, bytes) else blob)
-        if isinstance(data, dict) and isinstance(data.get('address'), str) and isinstance(data.get('code'), str):
-            return data['address'], data['code']
-    except (pywintypes.error, UnicodeError, ValueError, KeyError, TypeError):
+        if (isinstance(data, dict) and isinstance(data.get('address'), str) and data['address'].strip()
+                and isinstance(data.get('code'), str) and len(data['code']) >= 12):
+            return data['address'].strip(), data['code']
+    except pywintypes.error as error:
+        if error.winerror != 1168:  # Данные ещё не сохранены.
+            connection_results.put(('notice', 'Windows не смогла прочитать сохранённые данные. Введите их заново.'))
+    except (UnicodeError, ValueError, KeyError, TypeError):
+        connection_results.put(('notice', 'Сохранённые данные повреждены. Введите адрес и код заново.'))
         pass
     return None
 
@@ -604,11 +610,11 @@ def try_connection(ip_address, access_code):
                 verified_access_code = access_code.encode("utf-8")
                 try:
                     save_connection(ip_address, access_code)
-                except (pywintypes.error, ValueError) as error:
-                    connection_results.put(('notice', f'Не удалось сохранить подключение: {error}'))
+                except (pywintypes.error, ValueError, TypeError):
+                    saved = False
                 else:
-                    connection_results.put(('remembered', (ip_address, access_code)))
-                connection_results.put(("connected", "Код подтверждён. Соединение установлено"))
+                    saved = True
+                connection_results.put(('connected', (ip_address, access_code, saved)))
                 close_result = None
                 icon_cache = {}
                 sent_icons = set()
@@ -681,37 +687,46 @@ def try_connection(ip_address, access_code):
         connection_results.put(("disconnected", f"Соединение завершено: {error}"))
 
     except UnicodeDecodeError:
-        connection_results.put(("disconnected", "Не удалось прочитать ответ"))
+        connection_results.put(("connection_error", "Не удалось прочитать ответ"))
 
     except ValueError as error:
-        connection_results.put(("disconnected", str(error)))
+        connection_results.put(("connection_error", str(error)))
     finally:
         pythoncom.CoUninitialize()
 
 def check_connection_result():
     """Показать событие соединения из очереди и запланировать следующую проверку."""
-    global retry_credentials, retry_timer
+    global retry_credentials, retry_timer, connecting
     try:
         event_type, message = connection_results.get_nowait()
     except queue.Empty:
         pass
     else:
-        if event_type == 'remembered':
-            retry_credentials = message
+        if event_type == 'connected':
+            address, code, saved = message
+            retry_credentials = (address, code)
+            status_label.configure(text='Подключено к преподавателю', text_color='#17685d')
+            recovery_label.configure(text='Данные сохранены в Windows. Следующий запуск подключится автоматически.'
+                                     if saved else 'Windows не сохранила данные. После перезапуска введите их заново.')
         else:
-            status_label.configure(text=message)
-        if event_type == "disconnected":
+            status_label.configure(text=message, text_color='#514062')
+        if event_type in ('disconnected', 'connection_error'):
+            connecting = False
             connect_button.configure(state="normal")
-            if retry_credentials and retry_timer is None:
-                status_label.configure(text=f"{message}  Повтор через 10 секунд")
+            ip_entry.configure(state='normal')
+            code_entry.configure(state='normal')
+            if event_type == 'disconnected' and retry_credentials and retry_timer is None:
+                status_label.configure(text=f"{message}\nПовтор через 10 секунд")
                 retry_timer = app.after(10000, retry_connection)
 
     app.after(100, check_connection_result)
 
 
-def connect_to_teacher():
+def connect_to_teacher(automatic=False):
     """Проверить введённые данные и запустить подключение в фоновом потоке."""
-    global retry_timer, retry_credentials
+    global retry_timer, retry_credentials, connecting
+    if connecting:
+        return
     if retry_timer is not None:
         app.after_cancel(retry_timer)
         retry_timer = None
@@ -727,8 +742,12 @@ def connect_to_teacher():
     elif len(access_code) < 12:
         status_label.configure(text="Код должен содержать не менее 12 символов")
     else:
-        status_label.configure(text="Подключение...")
+        connecting = True
+        status_label.configure(text="Подключаемся автоматически…" if automatic else "Подключение…",
+                               text_color='#514062')
         connect_button.configure(state="disabled")
+        ip_entry.configure(state='disabled')
+        code_entry.configure(state='disabled')
 
         connection_thread= threading.Thread(
             target=try_connection,
@@ -742,12 +761,10 @@ def connect_to_teacher():
 def retry_connection():
     global retry_timer
     retry_timer = None
-    if retry_credentials:
-        ip_entry.delete(0, 'end')
-        ip_entry.insert(0, retry_credentials[0])
-        code_entry.delete(0, 'end')
-        code_entry.insert(0, retry_credentials[1])
-        connect_to_teacher()
+    if retry_credentials == (ip_entry.get().strip(), code_entry.get()):
+        connect_to_teacher(automatic=True)
+    elif retry_credentials:
+        status_label.configure(text='Данные изменились. Нажмите «Подключиться».')
 
 
 def restore_connection():
@@ -755,6 +772,9 @@ def restore_connection():
     retry_credentials = load_connection()
     if retry_credentials:
         verified_access_code = retry_credentials[1].encode('utf-8')
+        ip_entry.insert(0, retry_credentials[0])
+        code_entry.insert(0, retry_credentials[1])
+        recovery_label.configure(text='Используем адрес и код последнего успешного подключения.')
         retry_connection()
 
 
@@ -775,50 +795,54 @@ def request_exit():
 
 
 app = ctk.CTk()
+app.iconbitmap(str(student_icon_path()))
 app.title("Класс — компьютер ученика")
-app.geometry("480x530")
-app.minsize(450, 510)
-app.configure(fg_color="#f3f6fb")
+app.geometry("490x560")
+app.minsize(460, 545)
+app.configure(fg_color="#f5f2fb")
 app.protocol("WM_DELETE_WINDOW", request_exit)
 app.bind('<Unmap>', minimize_to_tray)
 
 content = ctk.CTkFrame(app, fg_color="transparent")
 content.pack(fill="both", expand=True, padx=24, pady=20)
-ctk.CTkLabel(content, text="Компьютер ученика", anchor="w", text_color="#182338",
+ctk.CTkLabel(content, text="Компьютер ученика", anchor="w", text_color="#302243",
              font=ctk.CTkFont(family="Segoe UI", size=23, weight="bold")).pack(fill="x")
-ctk.CTkLabel(content, text="Подключение к преподавателю", anchor="w", text_color="#66758b",
+ctk.CTkLabel(content, text="Подключение к преподавателю", anchor="w", text_color="#756a84",
              font=ctk.CTkFont(family="Segoe UI", size=13)).pack(fill="x", pady=(0, 12))
 
-status_card = ctk.CTkFrame(content, fg_color="#e9f0fa", corner_radius=12, border_width=1, border_color="#d5e1f1")
+status_card = ctk.CTkFrame(content, fg_color="#f0eafa", corner_radius=12, border_width=1, border_color="#dfd2ef")
 status_card.pack(fill="x", pady=(0, 12))
-ctk.CTkLabel(status_card, text="СОСТОЯНИЕ СОЕДИНЕНИЯ", text_color="#5f728f", anchor="w",
+ctk.CTkLabel(status_card, text="СОСТОЯНИЕ СОЕДИНЕНИЯ", text_color="#716183", anchor="w",
              font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold")).pack(fill="x", padx=16, pady=(9, 0))
-status_label = ctk.CTkLabel(status_card, text="Нет подключения", anchor="w", text_color="#223f68",
+status_label = ctk.CTkLabel(status_card, text="Нет подключения", anchor="w", text_color="#47345f",
                             wraplength=380, justify="left", font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"))
 status_label.pack(fill="x", padx=16, pady=(0, 9))
+recovery_label = ctk.CTkLabel(status_card, text="После первого подключения Windows запомнит адрес и код.",
+                              text_color="#675d79", anchor="w", wraplength=370, justify="left", height=20)
+recovery_label.pack(fill="x", padx=16, pady=(0, 10))
 
-card = ctk.CTkFrame(content, fg_color="#ffffff", corner_radius=12, border_width=1, border_color="#e0e7f0")
+card = ctk.CTkFrame(content, fg_color="#ffffff", corner_radius=12, border_width=1, border_color="#e2d9ef")
 card.pack(fill="x")
-ctk.CTkLabel(card, text="Адрес преподавателя", text_color="#34435a", anchor="w").pack(fill="x", padx=16, pady=(10, 1))
+ctk.CTkLabel(card, text="Адрес преподавателя", text_color="#493957", anchor="w").pack(fill="x", padx=16, pady=(10, 1))
 ip_entry = ctk.CTkEntry(card, placeholder_text="Например, 192.168.1.10", height=34,
-                        fg_color="#f8fafd", border_color="#d5deeb", text_color="#182338", placeholder_text_color="#8491a4")
+                        fg_color="#faf8fd", border_color="#ded5eb", text_color="#302243", placeholder_text_color="#91849e")
 ip_entry.pack(fill="x", padx=16)
-ctk.CTkLabel(card, text="Общий код доступа", text_color="#34435a", anchor="w").pack(fill="x", padx=16, pady=(6, 1))
+ctk.CTkLabel(card, text="Общий код доступа", text_color="#493957", anchor="w").pack(fill="x", padx=16, pady=(6, 1))
 code_entry = ctk.CTkEntry(card, placeholder_text="Код преподавателя", show="*", height=34,
-                          fg_color="#f8fafd", border_color="#d5deeb", text_color="#182338", placeholder_text_color="#8491a4")
+                          fg_color="#faf8fd", border_color="#ded5eb", text_color="#302243", placeholder_text_color="#91849e")
 code_entry.pack(fill="x", padx=16)
 connect_button = ctk.CTkButton(card, text="Подключиться", command=connect_to_teacher, height=36,
-                               fg_color="#346dcc", hover_color="#285bab", text_color="#ffffff", text_color_disabled="#c4d2e6")
+                               fg_color="#67439a", hover_color="#513479", text_color="#ffffff", text_color_disabled="#dcd0ea")
 connect_button.pack(fill="x", padx=16, pady=(12, 14))
 
-ctk.CTkLabel(content, text="Что видит преподаватель", anchor="w", text_color="#34435a",
+ctk.CTkLabel(content, text="Что видит преподаватель", anchor="w", text_color="#493957",
              font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold")).pack(fill="x", pady=(10, 0))
 ctk.CTkLabel(content, text="Преподаватель видит открытые окна и ярлыки рабочего стола. Он может запросить запуск приложения или закрытие окна.",
-             text_color="#66758b", anchor="nw", wraplength=390, justify="left",
+             text_color="#756a84", anchor="nw", wraplength=390, justify="left",
              font=ctk.CTkFont(family="Segoe UI", size=12)).pack(fill="x")
 
 app.after(100, check_connection_result)
-app.after(300, restore_connection)
+app.after_idle(restore_connection)
 app.after(100, check_tray_events)
 start_tray()
 app.mainloop()
